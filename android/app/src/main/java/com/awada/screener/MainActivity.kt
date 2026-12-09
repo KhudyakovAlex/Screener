@@ -50,6 +50,12 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { startCapture() }
 
+    private val localPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) onPrimary()
+    }
+
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -86,7 +92,7 @@ class MainActivity : ComponentActivity() {
                         Text("Скрин телефона сразу в буфер компьютера.")
                         OutlinedTextField(
                             value = ip,
-                            onValueChange = { ipState.value = it },
+                            onValueChange = { pushHost(it) },
                             label = { Text("IP компьютера") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -136,6 +142,16 @@ class MainActivity : ComponentActivity() {
         return kept
     }
 
+    private fun pushHost(value: String) {
+        ipState.value = value
+        val clean = value.trim()
+        if (clean.isEmpty()) return
+        prefs.edit().putString(KEY_IP, clean).commit()
+        if (ShotService.running) {
+            startService(Intent(this, ShotService::class.java).putExtra(ShotService.EXTRA_HOST, clean))
+        }
+    }
+
     private fun useHost(host: String) {
         val clean = host.trim().ifEmpty { return }
         ipState.value = clean
@@ -144,7 +160,7 @@ class MainActivity : ComponentActivity() {
         prefs.edit()
             .putString(KEY_IP, clean)
             .putString(KEY_IPS, kept.joinToString("\n"))
-            .apply()
+            .commit()
         if (ShotService.running) {
             startService(Intent(this, ShotService::class.java).putExtra(ShotService.EXTRA_HOST, clean))
         }
@@ -156,6 +172,13 @@ class MainActivity : ComponentActivity() {
         if (ShotService.running) {
             startService(Intent(this, ShotService::class.java).setAction(ShotService.ACTION_STOP))
             running.value = false
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 36 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_LOCAL_NETWORK)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            localPermission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
             return
         }
         if (Build.VERSION.SDK_INT >= 33 &&

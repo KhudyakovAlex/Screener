@@ -329,7 +329,7 @@ namespace Screener
     internal sealed class PhoneInbox : IDisposable
     {
         public const int Port = 47123;
-        const int MaxBytes = 25 * 1024 * 1024;
+        const int MaxBytes = 60 * 1024 * 1024;
 
         readonly CaptureController _capture;
         readonly Form _gate;
@@ -410,46 +410,83 @@ namespace Screener
         void Serve(object state)
         {
             var client = (TcpClient)state;
+            string who = "?";
             try
             {
-                client.ReceiveTimeout = 8000;
+                who = client.Client.RemoteEndPoint == null ? "?" : client.Client.RemoteEndPoint.ToString();
+                client.ReceiveTimeout = 20000;
                 client.SendTimeout = 8000;
                 using (client)
                 using (var stream = client.GetStream())
                 {
                     byte[] body;
-                    if (!ReadBody(stream, out body))
+                    string why;
+                    if (!ReadBody(stream, out body, out why))
                     {
+                        Log(who + " bad request " + why);
                         Write(stream, "400");
                         return;
                     }
                     Bitmap bmp;
                     try
                     {
-                        using (var ms = new MemoryStream(body))
-                        using (var img = Image.FromStream(ms))
-                            bmp = new Bitmap(img);
+                        bmp = Decode(body);
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        Log(who + " image " + body.Length + " " + ex.Message);
+                        try { File.WriteAllBytes(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "last-shot.bin"), body); } catch { }
                         Write(stream, "400");
                         return;
                     }
                     _gate.BeginInvoke(new Action(delegate { _capture.AcceptPhoneImage(bmp); }));
+                    Log(who + " ok " + body.Length);
                     Write(stream, "200");
                 }
             }
-            catch { try { client.Close(); } catch { } }
+            catch (Exception ex)
+            {
+                Log(who + " fail " + ex.Message);
+                try { client.Close(); } catch { }
+            }
         }
 
-        static bool ReadBody(NetworkStream stream, out byte[] body)
+        static Bitmap Decode(byte[] body)
+        {
+            using (var ms = new MemoryStream(body))
+            using (var img = Image.FromStream(ms, false, false))
+            {
+                var bmp = new Bitmap(img.Width, img.Height, PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(bmp))
+                    g.DrawImage(img, 0, 0, img.Width, img.Height);
+                return bmp;
+            }
+        }
+
+        static void Log(string line)
+        {
+            try
+            {
+                File.AppendAllText(
+                    Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "shot-log.txt"),
+                    DateTime.Now.ToString("HH:mm:ss ") + line + Environment.NewLine);
+            }
+            catch { }
+        }
+
+        static bool ReadBody(NetworkStream stream, out byte[] body, out string why)
         {
             body = null;
+            why = "";
             var header = new MemoryStream();
             var one = new byte[1];
             while (header.Length < 16384)
             {
-                if (stream.Read(one, 0, 1) != 1) return false;
+                if (stream.Read(one, 0, 1) != 1)
+                {
+                    why = "eof header " + Preview(header);
+                    return false;
+                }
                 header.WriteByte(one[0]);
                 if (header.Length >= 4)
                 {
@@ -463,6 +500,7 @@ namespace Screener
             if (text.StartsWith("GET ", StringComparison.OrdinalIgnoreCase))
             {
                 body = new byte[0];
+                why = "get";
                 return false;
             }
             int length = 0;
@@ -474,16 +512,37 @@ namespace Screener
                     int.TryParse(lines[i].Substring(15).Trim(), out length);
                 }
             }
-            if (length <= 0 || length > MaxBytes) return false;
+            if (length <= 0 || length > MaxBytes)
+            {
+                why = "length " + length + " " + Preview(header);
+                return false;
+            }
             body = new byte[length];
             int got = 0;
             while (got < length)
             {
                 int read = stream.Read(body, got, length - got);
-                if (read <= 0) return false;
+                if (read <= 0)
+                {
+                    why = "body " + got + "/" + length;
+                    return false;
+                }
                 got += read;
             }
             return true;
+        }
+
+        static string Preview(MemoryStream header)
+        {
+            int n = (int)Math.Min(header.Length, 180);
+            var raw = header.GetBuffer();
+            var chars = new char[n];
+            for (int i = 0; i < n; i++)
+            {
+                byte b = raw[i];
+                chars[i] = b >= 32 && b < 127 ? (char)b : '.';
+            }
+            return new string(chars);
         }
 
         static void Write(NetworkStream stream, string code)

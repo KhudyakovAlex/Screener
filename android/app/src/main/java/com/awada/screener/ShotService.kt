@@ -28,6 +28,7 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.Executors
@@ -43,8 +44,11 @@ class ShotService : Service() {
     private var host = MainActivity.DEFAULT_IP
     private var busy = false
     private var closed = false
-    private var wantShot = false
+    private var grab = false
+    private var armed = false
+    private var encoding = 0
     private var shotGen = 0
+    @Volatile private var latest: ByteArray? = null
 
     private val callback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -130,16 +134,26 @@ class ShotService : Service() {
         this.reader = reader
         reader.setOnImageAvailableListener({ source ->
             val image = try {
-                source.acquireNextImage()
+                source.acquireLatestImage()
             } catch (_: Exception) {
                 null
             } ?: return@setOnImageAvailableListener
-            if (!wantShot || closed) {
+            if (!grab || !armed || closed) {
                 image.close()
                 return@setOnImageAvailableListener
             }
-            wantShot = false
-            deliver(image, shotGen)
+            val gen = shotGen
+            encoding++
+            io.execute {
+                val bytes = runCatching { toPng(image) }.getOrNull()
+                image.close()
+                handler.post {
+                    encoding--
+                    if (bytes == null || gen != shotGen) return@post
+                    latest = bytes
+                    publish(gen)
+                }
+            }
         }, handler)
         display = projection?.createVirtualDisplay(
             "screener",
@@ -211,33 +225,72 @@ class ShotService : Service() {
         }
         busy = true
         val gen = ++shotGen
+        latest = null
+        armed = false
+        grab = true
         button?.visibility = View.INVISIBLE
         handler.postDelayed({
             if (closed || gen != shotGen) return@postDelayed
-            wantShot = true
-            handler.postDelayed({
-                if (closed || gen != shotGen || !wantShot) return@postDelayed
-                wantShot = false
-                button?.visibility = View.VISIBLE
-                busy = false
-                toast("Кадр не получен")
-            }, 1000)
-        }, 150)
+            latest = null
+            armed = true
+            poke()
+            waitFrame(gen, 8)
+        }, 200)
     }
 
-    private fun deliver(image: Image, gen: Int) {
+    private fun waitFrame(gen: Int, left: Int) {
+        handler.postDelayed({
+            if (closed || gen != shotGen || !grab) return@postDelayed
+            if (latest != null && encoding == 0) {
+                publish(gen)
+                return@postDelayed
+            }
+            if (left > 0) {
+                waitFrame(gen, left - 1)
+                return@postDelayed
+            }
+            grab = false
+            armed = false
+            button?.visibility = View.VISIBLE
+            busy = false
+            toast("Кадр не получен")
+        }, 250)
+    }
+
+    private fun publish(gen: Int) {
+        if (closed || gen != shotGen || !grab) return
+        val bytes = latest ?: return
+        grab = false
+        armed = false
+        send(bytes, gen)
+    }
+
+    private fun poke() {
+        val surface = reader?.surface ?: return
+        val vd = display ?: return
+        runCatching {
+            vd.setSurface(null)
+            vd.setSurface(surface)
+        }
+    }
+
+    private fun send(bytes: ByteArray, gen: Int) {
         val target = host
         io.execute {
-            val bytes = runCatching { toPng(image) }.getOrNull()
-            image.close()
-            val ok = bytes != null && runCatching { upload(target, bytes) }.getOrDefault(false)
+            val reason = upload(target, bytes)
             handler.post {
                 if (closed || gen != shotGen) return@post
                 button?.visibility = View.VISIBLE
                 busy = false
-                toast(if (ok) "В буфере компьютера" else "Компьютер не ответил")
+                val text = if (reason.isEmpty()) "В буфере компьютера" else reason
+                note(text)
+                toast(text)
             }
         }
+    }
+
+    private fun note(text: String) {
+        runCatching { File(filesDir, "last.txt").writeText(text) }
     }
 
     private fun screen(): Triple<Int, Int, Int> {
@@ -302,26 +355,32 @@ class ShotService : Service() {
             bitmap.copyPixelsFromBuffer(buffer)
             val shot = if (bmpWidth == width) bitmap else Bitmap.createBitmap(bitmap, 0, 0, width, height)
             val stream = ByteArrayOutputStream()
-            shot.compress(Bitmap.CompressFormat.PNG, 100, stream)
+            shot.compress(Bitmap.CompressFormat.JPEG, 80, stream)
             if (shot !== bitmap) shot.recycle()
             bitmap.recycle()
             return stream.toByteArray()
         }
 
-        private fun upload(host: String, bytes: ByteArray): Boolean {
+        private fun upload(host: String, bytes: ByteArray): String {
             val socket = Socket()
-            socket.connect(InetSocketAddress(host, 47123), 5000)
-            socket.soTimeout = 20000
             return try {
+                socket.connect(InetSocketAddress(host, 47123), 8000)
+                socket.soTimeout = 20000
                 val out = socket.getOutputStream()
-                val head = "POST /shot HTTP/1.1\r\nHost: $host:47123\r\nContent-Type: image/png\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                val head = "POST /shot HTTP/1.1\r\nHost: $host:47123\r\nContent-Type: image/jpeg\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
                 out.write(head.toByteArray(Charsets.US_ASCII))
                 out.write(bytes)
                 out.flush()
                 val line = socket.getInputStream().bufferedReader(Charsets.US_ASCII).readLine().orEmpty()
-                line.contains("200")
+                if (line.contains(" 200 ")) "" else "$host: $line"
+            } catch (e: Exception) {
+                val why = e.message?.substringBefore('\n')?.take(80) ?: e.javaClass.simpleName
+                "$host: $why"
             } finally {
-                socket.close()
+                try {
+                    socket.close()
+                } catch (_: Exception) {
+                }
             }
         }
     }
