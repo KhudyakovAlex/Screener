@@ -237,7 +237,6 @@ namespace Screener
                 try { Clipboard.SetText(PhoneInbox.PrimaryUrl()); }
                 catch { }
             };
-
             var menu = new ContextMenuStrip();
             menu.Items.Add(_cutItem);
             menu.Items.Add(_drawItem);
@@ -419,9 +418,24 @@ namespace Screener
                 using (client)
                 using (var stream = client.GetStream())
                 {
-                    byte[] body;
+                    string head;
                     string why;
-                    if (!ReadBody(stream, out body, out why))
+                    if (!ReadHeader(stream, out head, out why))
+                    {
+                        if (head.Length > 0) Log(who + " bad request " + why);
+                        Write(stream, "400");
+                        return;
+                    }
+                    string method;
+                    string path;
+                    SplitRequest(head, out method, out path);
+                    if (method == "GET")
+                    {
+                        Write(stream, "404");
+                        return;
+                    }
+                    byte[] body;
+                    if (!ReadLength(stream, head, out body, out why))
                     {
                         Log(who + " bad request " + why);
                         Write(stream, "400");
@@ -474,9 +488,9 @@ namespace Screener
             catch { }
         }
 
-        static bool ReadBody(NetworkStream stream, out byte[] body, out string why)
+        static bool ReadHeader(NetworkStream stream, out string text, out string why)
         {
-            body = null;
+            text = "";
             why = "";
             var header = new MemoryStream();
             var one = new byte[1];
@@ -496,25 +510,40 @@ namespace Screener
                         break;
                 }
             }
-            var text = Encoding.ASCII.GetString(header.GetBuffer(), 0, (int)header.Length);
-            if (text.StartsWith("GET ", StringComparison.OrdinalIgnoreCase))
+            text = Encoding.ASCII.GetString(header.GetBuffer(), 0, (int)header.Length);
+            return true;
+        }
+
+        static void SplitRequest(string head, out string method, out string path)
+        {
+            method = "";
+            path = "/";
+            int line = head.IndexOf("\r\n", StringComparison.Ordinal);
+            string first = line < 0 ? head : head.Substring(0, line);
+            string[] parts = first.Split(' ');
+            if (parts.Length >= 1) method = parts[0].ToUpperInvariant();
+            if (parts.Length >= 2)
             {
-                body = new byte[0];
-                why = "get";
-                return false;
+                path = parts[1];
+                int q = path.IndexOf('?');
+                if (q >= 0) path = path.Substring(0, q);
             }
+        }
+
+        static bool ReadLength(NetworkStream stream, string head, out byte[] body, out string why)
+        {
+            body = null;
+            why = "";
             int length = 0;
-            var lines = text.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
             for (int i = 0; i < lines.Length; i++)
             {
                 if (lines[i].StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
-                {
                     int.TryParse(lines[i].Substring(15).Trim(), out length);
-                }
             }
             if (length <= 0 || length > MaxBytes)
             {
-                why = "length " + length + " " + Preview(header);
+                why = "length " + length;
                 return false;
             }
             body = new byte[length];
@@ -765,7 +794,8 @@ namespace Screener
                 return;
             }
 
-            _b = p;
+            if (!_frame.HitsSave(p))
+                _b = p;
             Native.SetCursor(_cross);
             var live = Norm(_a, _b);
             if (!_brokeChord && (live.Width >= 2 || live.Height >= 2))
@@ -966,6 +996,19 @@ namespace Screener
                     int msg = wParam.ToInt32();
                     var info = (Native.MsLl)Marshal.PtrToStructure(lParam, typeof(Native.MsLl));
                     var pt = new Point(info.pt.X, info.pt.Y);
+                    bool onSave = _frame.HitsSave(pt);
+                    if (onSave && _tracking && msg == WmMouseMove)
+                        return (IntPtr)1;
+                    if (onSave && msg == WmLButtonUp)
+                    {
+                        string saved;
+                        TakePng(out saved);
+                        _penPts.Clear();
+                        if (_tracking) _button = false;
+                        return (IntPtr)1;
+                    }
+                    if (onSave && _drawing && (msg == WmLButtonDown || (msg == WmMouseMove && Native.IsDown(VkLButton))))
+                        return (IntPtr)1;
                     if (_drawing && _pad != null && (msg == WmLButtonDown || msg == WmLButtonUp
                         || (msg == WmMouseMove && Native.IsDown(VkLButton))))
                         _penPts.Add(pt);
@@ -1035,6 +1078,48 @@ namespace Screener
                 catch { Fail(); }
             };
             timer.Start();
+        }
+
+        public byte[] TakePng(out string name)
+        {
+            name = null;
+            Bitmap src = null;
+            bool owned = false;
+            try
+            {
+                if (_drawing && _pad != null)
+                    src = _pad.Copy();
+                else if (_tracking && _button)
+                {
+                    var rect = _frame.Clamp(Norm(_a, _b));
+                    if (rect.Width < 2 || rect.Height < 2) return null;
+                    src = ScreenGrab.Grab(rect);
+                    owned = true;
+                }
+                if (src == null) return null;
+                name = "screener-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".png";
+                using (var ms = new MemoryStream())
+                {
+                    src.Save(ms, ImageFormat.Png);
+                    var bytes = ms.ToArray();
+                    try
+                    {
+                        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Screener");
+                        Directory.CreateDirectory(dir);
+                        File.WriteAllBytes(Path.Combine(dir, name), bytes);
+                        _icon.BalloonTipTitle = "Screener";
+                        _icon.BalloonTipText = "PNG в Изображения\\Screener";
+                        _icon.ShowBalloonTip(1500);
+                    }
+                    catch { }
+                    return bytes;
+                }
+            }
+            finally
+            {
+                if (owned && src != null) src.Dispose();
+                else if (src != null) src.Dispose();
+            }
         }
 
         public void AcceptPhoneImage(Bitmap bmp)
@@ -1247,6 +1332,12 @@ namespace Screener
             _down = false;
         }
 
+        public Bitmap Copy()
+        {
+            if (_bmp == null) return null;
+            return new Bitmap(_bmp);
+        }
+
         public Bitmap Take()
         {
             var bmp = _bmp;
@@ -1287,6 +1378,7 @@ namespace Screener
     internal sealed class FrameForm : IDisposable
     {
         readonly Edge[] _edges = { new Edge(true), new Edge(false), new Edge(true), new Edge(false) };
+        readonly SaveChip _save = new SaveChip();
 
         public Rectangle Clamp(Rectangle rect)
         {
@@ -1301,10 +1393,18 @@ namespace Screener
             _edges[1].Place(rect.X, rect.Y, h);
             _edges[2].Place(rect.X, rect.Bottom - 1, w);
             _edges[3].Place(rect.Right - 1, rect.Y, h);
+            _save.Place(rect.Right - SaveChip.WidthPx, rect.Top);
+            _save.Raise();
+        }
+
+        public bool HitsSave(Point screen)
+        {
+            return _save.Hit(screen);
         }
 
         public void HideFrame()
         {
+            _save.HideChip();
             for (int i = 0; i < _edges.Length; i++)
                 _edges[i].HideEdge();
         }
@@ -1313,12 +1413,14 @@ namespace Screener
         {
             for (int i = 0; i < _edges.Length; i++)
                 _edges[i].Raise();
+            _save.Raise();
         }
 
         public void Dispose()
         {
             for (int i = 0; i < _edges.Length; i++)
                 _edges[i].Dispose();
+            _save.Dispose();
         }
 
         static Rectangle VirtualScreen()
@@ -1328,6 +1430,120 @@ namespace Screener
                 Native.GetSystemMetrics(77),
                 Native.GetSystemMetrics(78),
                 Native.GetSystemMetrics(79));
+        }
+
+        sealed class SaveChip : Form
+        {
+            public const int WidthPx = 64;
+            public const int HeightPx = 26;
+            bool _ready;
+            bool _shown;
+            Rectangle _spot;
+            readonly Font _font = new Font(SystemFonts.MessageBoxFont.FontFamily, 9f, FontStyle.Bold);
+
+            public SaveChip()
+            {
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual;
+                AutoScaleMode = AutoScaleMode.None;
+                TopMost = true;
+                BackColor = Color.White;
+                Text = "ScreenerPNG";
+                Size = new Size(WidthPx, HeightPx);
+            }
+
+            protected override bool ShowWithoutActivation
+            {
+                get { return true; }
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    var p = base.CreateParams;
+                    p.ExStyle |= 0x00000080;
+                    p.ExStyle |= 0x00000008;
+                    p.ExStyle |= 0x08000000;
+                    return p;
+                }
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == 0x20)
+                {
+                    Native.SetCursor(Native.LoadCursor(IntPtr.Zero, (IntPtr)32512));
+                    m.Result = (IntPtr)1;
+                    return;
+                }
+                if (m.Msg == 0x21)
+                {
+                    m.Result = (IntPtr)3;
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+
+            public void Place(int x, int y)
+            {
+                var spot = new Rectangle(x, y, WidthPx, HeightPx);
+                var handle = Handle;
+                if (!_ready)
+                {
+                    Native.SetWindowDisplayAffinity(handle, 0x11);
+                    _ready = true;
+                }
+                if (_spot.Equals(spot) && _shown) return;
+                _spot = spot;
+                Native.ShowWindow(handle, 8);
+                Native.SetWindowPos(handle, new IntPtr(-1), x, y, WidthPx, HeightPx, 0x0010 | 0x0040);
+                _shown = true;
+                Invalidate();
+            }
+
+            public bool Hit(Point screen)
+            {
+                if (!_shown) return false;
+                var spot = _spot;
+                spot.Inflate(6, 6);
+                return spot.Contains(screen);
+            }
+
+            public void Raise()
+            {
+                if (_shown && IsHandleCreated)
+                    Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0010 | 0x0001 | 0x0002);
+            }
+
+            public void HideChip()
+            {
+                if (_shown && IsHandleCreated)
+                    Native.ShowWindow(Handle, 0);
+                _shown = false;
+                _spot = Rectangle.Empty;
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.Clear(Color.White);
+                using (var pen = new Pen(Color.FromArgb(255, 40, 40), 2f))
+                    e.Graphics.DrawRectangle(pen, 1, 1, Width - 3, Height - 3);
+                TextRenderer.DrawText(
+                    e.Graphics,
+                    "PNG",
+                    _font,
+                    ClientRectangle,
+                    Color.FromArgb(255, 40, 40),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) _font.Dispose();
+                base.Dispose(disposing);
+            }
         }
 
         sealed class Edge : Form
