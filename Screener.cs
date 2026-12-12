@@ -1393,8 +1393,13 @@ namespace Screener
             _edges[1].Place(rect.X, rect.Y, h);
             _edges[2].Place(rect.X, rect.Bottom - 1, w);
             _edges[3].Place(rect.Right - 1, rect.Y, h);
-            _save.Place(rect.Right - SaveChip.WidthPx, rect.Top);
-            _save.Raise();
+            if (w > SaveChip.WidthPx + 8 && h > SaveChip.HeightPx + 8)
+            {
+                _save.Place(rect.Right - SaveChip.WidthPx, rect.Top);
+                _save.Raise();
+            }
+            else
+                _save.HideChip();
         }
 
         public bool HitsSave(Point screen)
